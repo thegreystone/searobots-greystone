@@ -17,6 +17,16 @@ final class SonarIntel {
 
 	private static final double DT = 0.02;
 
+	/** Learned during the match: this opponent's torpedoes outlast the nominal 240 s. */
+	boolean foeLongTorps;
+	/** Own heading at the last update, to know which bearings lie in the sonar baffles. */
+	double ownHeading;
+
+	/** True if a weapon last fixed at (wx, wy) would now sit in the blind cone astern. */
+	boolean inBaffles(double sx, double sy, double wx, double wy) {
+		return Math.abs(Geo.angleDiff(ownHeading, Geo.bearing(sx, sy, wx, wy))) > Math.toRadians(122.0);
+	}
+
 	// ── Tracked weapon in the water ──────────────────────────────────
 	static final class Weapon {
 		boolean live;
@@ -33,15 +43,19 @@ final class SonarIntel {
 		int sightings;
 		int misses;
 
+		/** Extra endurance granted once the opponent has shown duty-cycle torpedoes. */
+		double extra;
+
 		double fuelLeft(long now) {
 			return (own ? Geo.OWN_TORP_FUEL_SECONDS : Geo.TORP_FUEL_SECONDS) - (now - launchTick) * DT;
 		}
 
 		double hostileFuelLeft(long now) {
 			// Reserve margin for enemy zero-fuel coast-turns and unpowered terminal glide
-			double base = fuelLeft(now) + 12.0;
+			double base = fuelLeft(now) + 12.0 + extra;
+			// A weapon still seen running fast is still under power, whatever its age.
 			if ((now - activeFixTick) * DT < 10.0 && Math.hypot(vx, vy) > 14.0) {
-				base = Math.max(base, 12.0);
+				base = Math.max(base, 90.0);
 			}
 			return base;
 		}
@@ -832,7 +846,9 @@ final class SonarIntel {
 	int ownWeaponsRunning(long tick) {
 		int recent = 0;
 		for (int i = 0; i < Math.min(ownLaunches, ownLaunchTicks.length); i++) {
-			if ((tick - ownLaunchTicks[i]) * DT < 290.0) recent++;
+			// Own torpedoes run 360 s on the duty cycle and die about 10 s after that. A shorter window
+			// counts their echoes as hostile and declares the enemy dry too early.
+			if ((tick - ownLaunchTicks[i]) * DT < Geo.OWN_TORP_FUEL_SECONDS + 20.0) recent++;
 		}
 		int old = Math.max(0, ownLaunches - recent);
 		return Math.max(0, recent - Math.max(0, ownDetonations - old));
@@ -864,6 +880,7 @@ final class SonarIntel {
 		Vec3 pos = self.pose().position();
 		double x = pos.x(), y = pos.y(), z = pos.z();
 		double heading = self.pose().heading();
+		ownHeading = heading;
 
 		enemy.coastDecay(tick);
 		processExplosions(in, tick, x, y);
@@ -1201,6 +1218,13 @@ final class SonarIntel {
 		for (Weapon w : weapons) {
 			if (!w.live) continue;
 			double unseen = (tick - w.tick) * DT;
+			// A hostile torpedo still running fast after its nominal fuel is a duty-cycle weapon:
+			// from then on assume 360 s for this opponent.
+			if (w.hostile && !foeLongTorps && (tick - w.launchTick) * DT > 256.0
+					&& (tick - w.activeFixTick) * DT < 6.0 && Math.hypot(w.vx, w.vy) > 16.0) {
+				foeLongTorps = true;
+			}
+			w.extra = (!w.own && foeLongTorps) ? 120.0 : 0.0;
 			double effFuel = w.own ? w.fuelLeft(tick) : w.hostileFuelLeft(tick);
 			if (effFuel < -10.0) {
 				w.live = false;
@@ -1208,7 +1232,12 @@ final class SonarIntel {
 			}
 			if (w.hostile) {
 				// NEVER drop a confirmed hostile torpedo just because a ridge briefly occluded it!
-				if (unseen > 115.0) {
+				// A torpedo chasing us from astern sits in our baffles: not seeing it proves nothing,
+				// so it stays a threat until its fuel is gone.
+				boolean masked = inBaffles(sx, sy, w.x, w.y);
+				if (masked) {
+					// keep
+				} else if (unseen > 115.0) {
 					w.live = false;
 				} else if (w.misses >= 6 && unseen > 26.0) {
 					double occ = Geo.terrainOcclusionDb(chart.terrain, sx, sy, sz, w.px(tick), w.py(tick), -45.0, 50.0);
