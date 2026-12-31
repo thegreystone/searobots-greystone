@@ -34,7 +34,7 @@ final class SonarIntel {
 		int misses;
 
 		double fuelLeft(long now) {
-			return Geo.TORP_FUEL_SECONDS - (now - launchTick) * DT;
+			return (own ? Geo.OWN_TORP_FUEL_SECONDS : Geo.TORP_FUEL_SECONDS) - (now - launchTick) * DT;
 		}
 
 		double hostileFuelLeft(long now) {

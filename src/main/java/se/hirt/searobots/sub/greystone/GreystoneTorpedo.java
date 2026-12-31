@@ -66,6 +66,8 @@ public final class GreystoneTorpedo implements TorpedoController {
 	private double searchRadius = 220.0;
 	private int searchDir = 1;
 	private boolean detonated;
+	/** Estimate of the motor's actual output, mirroring the engine's throttle slew. */
+	private double motor = 1.0;
 
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
@@ -373,6 +375,13 @@ public final class GreystoneTorpedo implements TorpedoController {
 
 		out.setRudder(rudder);
 		out.setSternPlanes(planes);
+		// Rest the motor every third tick, but only while it is fully spooled up: thrust falls twice
+		// as fast as it rises, so the duty cycle can hold full thrust but never rebuild it after a coast.
+		if (throttle > 0.0 && motor >= 0.995 && (tick - releaseTick) % 3 == 2) {
+			throttle = 0.0;
+		}
+		double cmd = in.fuelRemaining() > 0.0 ? throttle : 0.0;
+		motor = cmd > motor ? Math.min(motor + 0.5 * dt, cmd) : Math.max(motor - 1.0 * dt, cmd);
 		out.setThrottle(throttle);
 
 		out.publishTarget(aimX, aimY, wantZ);

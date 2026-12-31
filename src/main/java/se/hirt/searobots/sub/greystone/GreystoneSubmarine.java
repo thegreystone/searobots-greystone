@@ -990,7 +990,7 @@ public final class GreystoneSubmarine implements SubmarineController {
 
 		// Honest anyFreeRun cornering + realistic stagger/coast fuel margin against fast runners
 		boolean enemyDry = intel.isEnemyDry();
-		double fuelBudget = enemyDry ? (Geo.TORP_FUEL_SECONDS - 11.0) : (Geo.TORP_FUEL_SECONDS - 21.0);
+		double fuelBudget = enemyDry ? (Geo.OWN_TORP_FUEL_SECONDS - 11.0) : (Geo.OWN_TORP_FUEL_SECONDS - 21.0);
 		if (!enemyDry && intel.enemyRuns == 1 && ehp > 0.75 && range > 3600.0) {
 			fuelBudget -= 6.0;
 		}
@@ -998,7 +998,7 @@ public final class GreystoneSubmarine implements SubmarineController {
 		targetCornered = duelSim.targetCornered;
 		nearMiss = !canKill && duelSim.closest < 420.0;
 		straightHit = canKill || (duelSim.simulate(x, y, heading, speed + 3.0, ex, ey, eh, es, ehp, false, 0.0,
-				Geo.TORP_FUEL_SECONDS - 14.0) && duelSim.hitTime < 185.0);
+				Geo.OWN_TORP_FUEL_SECONDS - 14.0) && duelSim.hitTime < 305.0);
 	}
 
 	private void considerFiring(SubmarineOutput out, double ex, double ey, double range, double brg,
