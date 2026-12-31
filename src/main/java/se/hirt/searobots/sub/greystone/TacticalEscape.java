@@ -263,6 +263,155 @@ final class TacticalEscape {
 		return false;
 	}
 
+	// ── Rollout evasion: straight runs against pursuing torpedoes ──
+
+	double runHeading = Double.NaN;
+	boolean runSurvives = true;
+	private final double[] rtx = new double[MAX_THREATS];
+	private final double[] rty = new double[MAX_THREATS];
+	private final double[] rtf = new double[MAX_THREATS];
+	private final double[] rtv = new double[MAX_THREATS];
+	private final boolean[] rta = new boolean[MAX_THREATS];
+
+	/**
+	 * Picks the run heading that survives the loaded threats, or failing that the one that is
+	 * caught last. Each heading is rolled out with own turn rate, acceleration and terrain
+	 * deflection against lead-pursuing torpedoes that burn their fuel and then coast down.
+	 */
+	boolean planRun(double x, double y, double heading, double speed, double hpRatio, double delay, double prev) {
+		runSurvives = true;
+		if (threatCount == 0) {
+			runHeading = Double.NaN;
+			return true;
+		}
+		double top = Geo.subTopSpeed(hpRatio);
+		double best = Double.NEGATIVE_INFINITY;
+		double bestH = Double.NaN;
+		boolean bestSurv = false;
+		for (int k = 0; k < 36; k++) {
+			double h = k * (Geo.TWO_PI / 36.0);
+			double sc = rollout(x, y, heading, speed, hpRatio, top, h, delay);
+			boolean surv = sc >= 1000.0;
+			if (Double.isFinite(prev)) {
+				sc -= Math.abs(Geo.angleDiff(prev, h)) * 9.0;
+			}
+			if (sc > best) {
+				best = sc;
+				bestH = h;
+				bestSurv = surv;
+			}
+		}
+		runHeading = bestH;
+		runSurvives = bestSurv;
+		return bestSurv;
+	}
+
+	private boolean blockedAhead(double px, double py, double h) {
+		double sh = Math.sin(h), ch = Math.cos(h);
+		for (double d = 150.0; d <= 450.0; d += 150.0) {
+			double qx = px + sh * d, qy = py + ch * d;
+			int c = chart.col(qx), r = chart.row(qy);
+			if (!chart.inGrid(c, r)) return true;
+			float k = chart.subCost[r * n + c];
+			if (k == 0f || k > 3.2f) return true;
+		}
+		return false;
+	}
+
+	private double rollout(double x, double y, double hd, double v, double hp, double top, double want,
+			double delay) {
+		int nT = threatCount;
+		for (int i = 0; i < nT; i++) {
+			rtx[i] = threatX[i];
+			rty[i] = threatY[i];
+			rtf[i] = threatFuel[i];
+			rtv[i] = threatSpeed[i];
+			rta[i] = true;
+		}
+		double px = x, py = y;
+		v = Math.max(v, 0.0);
+		double minCpa = 1e9;
+		int side = 0;
+		double thrust = 12000.0 * top * top;
+		final double dt = 1.0;
+		for (double t = 0.0; t < 360.0; t += dt) {
+			double w = hd;
+			if (t >= delay) {
+				w = want;
+				if (blockedAhead(px, py, w)) {
+					double alt = Double.NaN;
+					if (side == 0) {
+						double nb = 0.0, nd = 1e18;
+						for (int i = 0; i < nT; i++) {
+							double d = Math.hypot(rtx[i] - px, rty[i] - py);
+							if (rta[i] && d < nd) {
+								nd = d;
+								nb = Geo.bearing(px, py, rtx[i], rty[i]);
+							}
+						}
+						side = Math.abs(Geo.angleDiff(nb, w + 0.5)) >= Math.abs(Geo.angleDiff(nb, w - 0.5)) ? 1 : -1;
+					}
+					for (int j = 1; j <= 8 && Double.isNaN(alt); j++) {
+						double off = j * Math.toRadians(20.0);
+						if (!blockedAhead(px, py, w + side * off)) {
+							alt = w + side * off;
+						} else if (!blockedAhead(px, py, w - side * off)) {
+							alt = w - side * off;
+							side = -side;
+						}
+					}
+					if (Double.isNaN(alt)) {
+						return t - 60.0;
+					}
+					w = alt;
+				}
+			}
+			double err = Geo.angleDiff(hd, w);
+			double rate = Geo.subMaxYawRate(Math.max(v, 3.0), hp) * dt;
+			hd = Geo.norm(hd + Geo.clamp(err, -rate, rate));
+			double drag = 12000.0 * v * v * (Math.abs(err) > 0.35 ? 1.35 : 1.0);
+			v = Math.max(0.0, v + (thrust - drag) / 3.75e6 * dt);
+			px += Math.sin(hd) * v * dt;
+			py += Math.cos(hd) * v * dt;
+			if (!chart.passable(px, py)) {
+				return t - 60.0;
+			}
+			boolean any = false;
+			for (int i = 0; i < nT; i++) {
+				if (!rta[i]) continue;
+				double dx = px - rtx[i], dy = py - rty[i];
+				double d = Math.hypot(dx, dy);
+				if (d < minCpa) minCpa = d;
+				if (d < 40.0) {
+					return t;
+				}
+				double sp = rtv[i];
+				if (rtf[i] <= 0.0) {
+					sp = sp / (1.0 + 0.0075 * sp * dt);
+					rtv[i] = sp;
+					if (sp < 11.0) {
+						rta[i] = false;
+						continue;
+					}
+				}
+				rtf[i] -= dt;
+				any = true;
+				double tgo = Math.min(d / Math.max(sp, 1.0), 30.0) * 0.8;
+				double ax = px + Math.sin(hd) * v * tgo - rtx[i];
+				double ay = py + Math.cos(hd) * v * tgo - rty[i];
+				double an = Math.hypot(ax, ay);
+				if (an > 1e-6) {
+					rtx[i] += ax / an * sp * dt;
+					rty[i] += ay / an * sp * dt;
+				}
+			}
+			if (!any) break;
+		}
+		// Among headings that survive, a modest miss distance is enough: prefer the run that ends
+		// nearest the middle of the arena, because the rim is where the next shot cannot be outrun.
+		return 1000.0 + Math.min(minCpa, 500.0) * 0.1 - Math.max(0.0, Math.hypot(px, py) - 3500.0) * 0.05;
+	}
+
 	private static double turnLagSec(double turn, double hpRatio) {
 		double base = 20.0 * Math.pow(turn / (Math.PI / 2.0), 1.55);
 		if (hpRatio >= 0.99) return base;

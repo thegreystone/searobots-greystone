@@ -50,6 +50,9 @@ public final class GreystoneSubmarine implements SubmarineController {
 	private static final double COMBAT_DEPTH = -68.0;
 	private static final double SEARCH_DEPTH = -52.0;
 	private static final double TORP_SPEED = 22.8;
+	// Rim discipline (see rimDiscipline): no outward course beyond the soft radius, inward beyond the hard one
+	private static final double RIM_SOFT_RADIUS = 3600.0;
+	private static final double RIM_HARD_RADIUS = 4300.0;
 
 	private MatchContext context;
 	private MatchConfig config;
@@ -248,7 +251,7 @@ public final class GreystoneSubmarine implements SubmarineController {
 			if (!activeThreat) {
 				escape.clearThreats();
 				double passiveElapsed = passiveTorpWarn ? Math.max(0.0, (tick - intel.passiveTorpStartTick) * DT) : 0.0;
-				double estFuel = Math.max(40.0, Geo.TORP_FUEL_SECONDS + 12.0 - passiveElapsed);
+				double estFuel = Math.max(40.0, foeFuel() + 12.0 - passiveElapsed);
 				if (intel.enemy.valid) {
 					escape.addThreat(intel.enemy.px(tick), intel.enemy.py(tick), estFuel, TORP_SPEED);
 				} else {
@@ -304,16 +307,17 @@ public final class GreystoneSubmarine implements SubmarineController {
 				wantHeading = clearHeading(tb + jukeSign * jukeOff, 450.0);
 				wantDepth = (z > -190.0) ? Math.max(-320.0, chart.ceilingAt(x, y) + 55.0) : -75.0;
 			} else {
-				if (tick - evadePlanTick >= 180 || !evadeRouteValid) {
-					boolean ok = escape.plan(x, y, heading, speed, hpRatio, 0.5, 6.0, true);
-					adoptEscapeRoute();
-					escapingViaCover = escape.escapedViaCover;
+				// Replan once a second: roll every heading out against the pursuing torpedoes.
+				if (tick - evadePlanTick >= 50 || !evadeRouteValid) {
+					runOk = escape.planRun(x, y, heading, speed, hpRatio, 0.0,
+							evadeRouteValid ? runPrev : Double.NaN);
+					runPrev = escape.runHeading;
+					escapingViaCover = false;
 					evadeRouteValid = true;
 					evadePlanTick = tick;
-					if (!ok) mode = "EVADE!";
 				}
-				if (escapingViaCover) mode = "COVER_RUN";
-				wantHeading = followEscapeRoute();
+				if (!runOk) mode = "EVADE!";
+				wantHeading = runPrev;
 				if (Double.isNaN(wantHeading)) {
 					wantHeading = fallbackFlee(freshSuspectBrg);
 				}
@@ -710,6 +714,10 @@ public final class GreystoneSubmarine implements SubmarineController {
 			}
 		}
 
+		if (rimApplies()) {
+			wantHeading = rimDiscipline(wantHeading);
+		}
+
 		// Execute scheduled salvo launches
 		continueSalvo(out);
 
@@ -764,6 +772,67 @@ public final class GreystoneSubmarine implements SubmarineController {
 			return false;
 		}
 		return tick > 50L * 420 && intel.lookout.regionSweptFraction(myReg) >= 0.55;
+	}
+
+	// Rollout evasion state: the heading chosen at the last replan, and whether it survives.
+	private double runPrev = Double.NaN;
+	private boolean runOk = true;
+
+	/** Powered endurance to assume for the opponent's torpedoes. */
+	private double foeFuel() {
+		return Geo.TORP_FUEL_SECONDS + (intel.foeLongTorps ? 120.0 : 0.0);
+	}
+
+	private int rimSide;
+	private long rimSideTick = -100_000;
+
+	/** Rim discipline applies in every posture except torpedo evasion, while the enemy may still be armed. */
+	private boolean rimApplies() {
+		if (mode.startsWith("EVADE") || mode.equals("JUKE") || mode.equals("OBJECTIVE")
+				|| mode.equals("BRIDGE") || mode.equals("DONE") || mode.equals("FINISH")) {
+			return false;
+		}
+		if (everBridged || navUsingBridge) return false;
+		return !intel.isEnemyDry() && !intel.enemyDead;
+	}
+
+	/**
+	 * Keeps the boat off the arena rim: beyond the soft radius the commanded course may no longer
+	 * point outward, and beyond the hard radius it must point inward. The tangent is chosen by
+	 * free water, by angle off an armed enemy, and by the original intention.
+	 */
+	private double rimDiscipline(double want) {
+		double r = Math.hypot(x, y);
+		if (r < RIM_SOFT_RADIUS) return want;
+		double outward = Geo.norm(Math.atan2(x, y));
+		double f = Geo.clamp((r - RIM_SOFT_RADIUS) / (RIM_HARD_RADIUS - RIM_SOFT_RADIUS), 0.0, 1.0);
+		double minOff = Math.toRadians(85.0 + 50.0 * f);
+		if (Math.abs(Geo.angleDiff(outward, want)) >= minOff) return want;
+		boolean threat = intel.enemy.valid && intel.enemy.updateAgeSec(tick) < 240.0;
+		double eb = threat ? Geo.bearing(x, y, intel.enemy.px(tick), intel.enemy.py(tick)) : Double.NaN;
+		double er = threat ? Geo.dist(x, y, intel.enemy.px(tick), intel.enemy.py(tick)) : Double.POSITIVE_INFINITY;
+		double best = want;
+		double bestScore = Double.NEGATIVE_INFINITY;
+		int bestSide = 0;
+		for (int s = -1; s <= 1; s += 2) {
+			double c = Geo.norm(outward + s * minOff);
+			double sc = -Math.abs(Geo.angleDiff(want, c));
+			sc += Math.min(chart.freeRun(x, y, c, 1500.0), 1500.0) / 1500.0 * 1.5;
+			if (threat && er < 5500.0) {
+				sc += Math.abs(Geo.angleDiff(eb, c)) / Math.PI * 2.0;
+			}
+			if (s == rimSide && (tick - rimSideTick) < 50L * 40) sc += 0.6;
+			if (sc > bestScore) {
+				bestScore = sc;
+				best = c;
+				bestSide = s;
+			}
+		}
+		if (bestSide != rimSide) {
+			rimSide = bestSide;
+			rimSideTick = tick;
+		}
+		return best;
 	}
 
 	private boolean isHoarderTactics() {
@@ -834,8 +903,7 @@ public final class GreystoneSubmarine implements SubmarineController {
 		return tick >= matadorStartTick && intel.ownHits == 0
 				&& (tick - lastSalvoStartTick) > 50L * 330
 				&& intel.ownWeaponsRunning(tick) == 0
-				&& torpedoes >= 3 && hpRatio >= 0.85 && intel.enemyRuns >= 0
-				&& intel.totalEnemyTorpsEstimated() >= 6;
+				&& torpedoes >= 3 && hpRatio >= 0.85 && intel.enemyRuns >= 0;
 	}
 
 	private boolean isOverdriveMatador(double range, boolean unseen) {
@@ -933,7 +1001,13 @@ public final class GreystoneSubmarine implements SubmarineController {
 			if (!intel.isWeaponThreat(w, tick, x, y)) continue;
 			double unseen = (tick - w.tick) * DT;
 			double wx, wy;
-			if (unseen > 8.0 && w.hostile) {
+			if (unseen > 8.0 && w.hostile && Double.isFinite(w.range) && intel.inBaffles(x, y, w.x, w.y)) {
+				// Masked astern: it has been closing at torpedo speed less our own run.
+				double d = Math.max(150.0, w.range - Math.max(3.0, 22.5 - speed) * unseen);
+				double b = Geo.bearing(x, y, w.x, w.y);
+				wx = x + Math.sin(b) * d;
+				wy = y + Math.cos(b) * d;
+			} else if (unseen > 8.0 && w.hostile) {
 				// Hostile weapon briefly occluded behind a ridge: assume it may be homing directly
 				// toward us instead of flying blindly past, so we never turn back into it!
 				double dToSelf = Geo.dist(w.x, w.y, x, y);
@@ -959,14 +1033,14 @@ public final class GreystoneSubmarine implements SubmarineController {
 		double closer = isEnemyCrippled() ? Math.min(220.0, range * 0.10) : Math.min(580.0, range * 0.24);
 		double comfMargin = chart.roomAt(x, y) < 900.0 ? 17.5 : 13.5;
 		escape.clearThreats();
-		escape.addThreat(ex - Math.sin(brg) * closer, ey - Math.cos(brg) * closer, Geo.TORP_FUEL_SECONDS, 23.5);
+		escape.addThreat(ex - Math.sin(brg) * closer, ey - Math.cos(brg) * closer, foeFuel(), 23.5);
 		comfortable = escape.plan(x, y, heading, speed, hpRatio, delay, comfMargin, false);
 		if (comfortable) {
 			escapable = true;
 			return;
 		}
 		escape.clearThreats();
-		escape.addThreat(ex, ey, Geo.TORP_FUEL_SECONDS, 23.2);
+		escape.addThreat(ex, ey, foeFuel(), 23.2);
 		escapable = escape.plan(x, y, heading, speed, hpRatio, 5.0, 10.0, true);
 		if (!escapable) {
 			boolean routeExhausted = runLen == 0 || Double.isNaN(followEscapeRoute())
@@ -990,7 +1064,7 @@ public final class GreystoneSubmarine implements SubmarineController {
 
 		// Honest anyFreeRun cornering + realistic stagger/coast fuel margin against fast runners
 		boolean enemyDry = intel.isEnemyDry();
-		double fuelBudget = enemyDry ? (Geo.TORP_FUEL_SECONDS - 11.0) : (Geo.TORP_FUEL_SECONDS - 21.0);
+		double fuelBudget = enemyDry ? (Geo.OWN_TORP_FUEL_SECONDS - 11.0) : (Geo.OWN_TORP_FUEL_SECONDS - 21.0);
 		if (!enemyDry && intel.enemyRuns == 1 && ehp > 0.75 && range > 3600.0) {
 			fuelBudget -= 6.0;
 		}
@@ -998,7 +1072,7 @@ public final class GreystoneSubmarine implements SubmarineController {
 		targetCornered = duelSim.targetCornered;
 		nearMiss = !canKill && duelSim.closest < 420.0;
 		straightHit = canKill || (duelSim.simulate(x, y, heading, speed + 3.0, ex, ey, eh, es, ehp, false, 0.0,
-				Geo.TORP_FUEL_SECONDS - 14.0) && duelSim.hitTime < 185.0);
+				Geo.OWN_TORP_FUEL_SECONDS - 14.0) && duelSim.hitTime < 305.0);
 	}
 
 	private void considerFiring(SubmarineOutput out, double ex, double ey, double range, double brg,
@@ -1009,8 +1083,9 @@ public final class GreystoneSubmarine implements SubmarineController {
 		if (torpedoes == 1 && !enemyDry && intel.enemyHp > 650.0) return;
 		if (intel.enemy.activeAgeSec(tick) > 7.5 && intel.enemy.sigma > 360.0) return;
 		if (enemyDry && intel.isActivePingingEnemy(tick) && intel.enemy.activeAgeSec(tick) > 6.5) return;
-		// Hard long-range discipline: never throw torpedoes into the void beyond 4.1 km!
-		if (range > 4100.0) return;
+		// Hard long-range discipline: never throw torpedoes into the void beyond 4.1 km, unless the
+		// honest simulation with the 360 s motor says the target cannot get away.
+		if (range > (canKill ? 4700.0 : 4100.0)) return;
 		if (enemyDry && range > 3200.0) return;
 
 		double closing = -(intel.enemy.vx * Math.sin(brg) + intel.enemy.vy * Math.cos(brg));
@@ -1113,26 +1188,29 @@ public final class GreystoneSubmarine implements SubmarineController {
 	private void considerEvadeCounterPunch(SubmarineOutput out) {
 		if (torpedoes <= 0 || salvoLeft > 0 || intel.enemyDead || !intel.enemy.valid) return;
 		boolean enemyDry = intel.isEnemyDry();
-		if (torpedoes == 1 && !enemyDry && intel.enemyHp > 650.0) return;
+		// Dead man's switch: with no surviving heading left, a pair fired back can still turn a
+		// loss into a draw, so the ammunition reserve and the range limit no longer apply.
+		boolean doomed = !runOk && mode.startsWith("EVADE!");
+		if (!doomed && torpedoes == 1 && !enemyDry && intel.enemyHp > 650.0) return;
 		if (intel.ownWeaponsRunning(tick) > 0 || (tick - lastSalvoStartTick) < 50 * 42) return;
 		if (intel.enemy.activeAgeSec(tick) > 8.5) return;
 
 		double ex = intel.enemy.px(tick), ey = intel.enemy.py(tick);
 		double range = Geo.dist(x, y, ex, ey);
-		if (range < 450.0 || range > 3050.0) return;
+		if (range < 450.0 || range > (doomed ? 4600.0 : 3050.0)) return;
 		if (!chart.torpDirectClear(x, y, ex, ey)) return;
 
 		double brg = Geo.bearing(x, y, ex, ey);
 		double closing = -(intel.enemy.vx * Math.sin(brg) + intel.enemy.vy * Math.cos(brg));
 		assessShot(ex, ey, brg);
-		if (torpedoes <= 2 && !enemyDry && !(canKill && (range < 2600.0 || intel.enemyHp <= 550.0))) return;
-		boolean worthCounter = canKill
+		if (!doomed && torpedoes <= 2 && !enemyDry && !(canKill && (range < 2600.0 || intel.enemyHp <= 550.0))) return;
+		boolean worthCounter = canKill || (doomed && straightHit)
 				|| (intel.enemyRuns != 1 && straightHit && intel.enemy.steadyFixes >= 4 && range < 2750.0)
 				|| (range < 2000.0 && closing > 3.0 && torpedoes > 3);
 		if (!worthCounter) return;
 
 		salvoUseDogleg = false;
-		salvoLeft = Math.min(canKill ? 2 : 1, torpedoes);
+		salvoLeft = Math.min(canKill || doomed ? 2 : 1, torpedoes);
 		salvoTotal = salvoLeft;
 		nextShotTick = tick;
 		lastSalvoStartTick = tick;
@@ -1189,22 +1267,20 @@ public final class GreystoneSubmarine implements SubmarineController {
 		out.launchTorpedo(new TorpedoLaunchCommand(Geo.bearing(x, y, ex, ey), 0.0, fuse, m.encode()));
 		intel.noteOwnLaunch(tick, x, y, fuse);
 		salvoLeft--;
-		// 5.2s stagger: prevents double-fuse waste while ensuring the second finishes the crippled target!
-		nextShotTick = tick + 260;
+		// 7.6s stagger: keeps 2nd torpedo outside 50m blast radius of 1st torpedo against 15 m/s runners!
+		nextShotTick = tick + 380;
 	}
 
 	/**
-	 * Optimal dynamic proximity fuse: widest radius that still guarantees a clean 2-hit kill on
-	 * healthy targets (~15.7m -> 564 dmg x2 = 1128 dmg!) or 1-hit kill on damaged targets (capped
-	 * at 22.5m for generous friendly-fire margin).
+	 * Optimal dynamic proximity fuse: tight 6.2m single-hit cripple fuse on healthy targets (~921 dmg
+	 * -> leaves target at ~79 HP / 8.3 m/s, with CPA manual detonation catching 7-27m near-misses!),
+	 * or wide guaranteed-kill finisher fuse on damaged targets (capped at 22.5m).
 	 */
 	private double chooseOptimalFuse() {
 		double hp = Math.max(intel.enemyHp, 30.0);
 		double blast = config.blastRadius();
-		double single = blast * (1.0 - Math.sqrt(hp / 1200.0)) - 1.5;
-		// 14.8m on healthy 1000 HP target -> 595 dmg x 2 = 1190 dmg (guaranteed 2-hit kill!)
-		double pair = blast * (1.0 - Math.sqrt(hp / 2400.0)) - 2.9;
-		double fuse = (single >= 12.0 ? single : pair);
+		double single = blast * (1.0 - Math.sqrt(Math.min(hp, 1180.0) / 1200.0)) - 1.5;
+		double fuse = (single >= 11.0 ? single : 6.2);
 
 		// Safe separation at 5 seconds when owner proximity-fuse exemption expires
 		double v0 = Math.max(speed, 0.0) + 3.0;

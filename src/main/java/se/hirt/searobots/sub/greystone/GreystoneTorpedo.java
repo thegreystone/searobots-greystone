@@ -66,6 +66,8 @@ public final class GreystoneTorpedo implements TorpedoController {
 	private double searchRadius = 220.0;
 	private int searchDir = 1;
 	private boolean detonated;
+	/** Estimate of the motor's actual output, mirroring the engine's throttle slew. */
+	private double motor = 1.0;
 
 	@Override
 	public void onLaunch(TorpedoLaunchContext context) {
@@ -168,7 +170,7 @@ public final class GreystoneTorpedo implements TorpedoController {
 		}
 
 		// 5. Closest-point-of-approach manual detonation fallback (ONLY after passing CPA!)
-		if (fixes > 0 && !detonated && fixAge < 1.8 && range3D < 52.0 && sinceLaunch > 5.5 && ownerRange > 165.0) {
+		if (fixes > 0 && !detonated && fixAge < 3.4 && range3D < 54.0 && sinceLaunch > 5.5 && ownerRange > 165.0) {
 			double wx = tvx - groundVel.x(), wy = tvy - groundVel.y(), wz = -groundVel.z();
 			double dot = rx * wx + ry * wy + rz * wz; // >= 0 means range is now opening (past CPA)
 			double tc = Geo.timeOfClosestApproach(rx, ry, rz, wx, wy, wz);
@@ -373,6 +375,13 @@ public final class GreystoneTorpedo implements TorpedoController {
 
 		out.setRudder(rudder);
 		out.setSternPlanes(planes);
+		// Rest the motor every third tick, but only while it is fully spooled up: thrust falls twice
+		// as fast as it rises, so the duty cycle can hold full thrust but never rebuild it after a coast.
+		if (throttle > 0.0 && motor >= 0.995 && (tick - releaseTick) % 3 == 2) {
+			throttle = 0.0;
+		}
+		double cmd = in.fuelRemaining() > 0.0 ? throttle : 0.0;
+		motor = cmd > motor ? Math.min(motor + 0.5 * dt, cmd) : Math.max(motor - 1.0 * dt, cmd);
 		out.setThrottle(throttle);
 
 		out.publishTarget(aimX, aimY, wantZ);
@@ -406,13 +415,14 @@ public final class GreystoneTorpedo implements TorpedoController {
 			double ey = pos.y() + Math.cos(c.bearing()) * gr;
 
 			double noise = 25.0 + 0.04 * c.range();
-			double brief = lastFixTick < 0 ? m.uncertainty : 0.0;
-			double tGate = noise + brief + 8.0 * sinceT;
+			double brief = lastFixTick < 0 ? m.uncertainty : (fixes < 4 ? 85.0 : 0.0);
+			double tGate = noise + brief + (fixes >= 4 ? 12.0 : 18.0) * sinceT;
 			double oGate = noise + 8.0 * sinceO + 80.0;
 			double dTrack = Math.hypot(ex - ptx, ey - pty);
 			double dLast = Math.hypot(ex - lastFixX, ey - lastFixY);
-			double reach = noise + brief + SUB_MAX_SPEED * sinceT;
-			double asT = (dTrack < tGate && dLast < reach) ? dTrack / tGate : Double.MAX_VALUE;
+			double reach = noise + (lastFixTick < 0 ? m.uncertainty : 55.0) + SUB_MAX_SPEED * sinceT;
+			double asT = dTrack < tGate ? dTrack / tGate
+					: (dLast < reach ? 0.70 + 0.50 * (dLast / reach) : Double.MAX_VALUE);
 			double dOwner = Math.hypot(ex - pox, ey - poy);
 			double dOwnerLast = Math.hypot(ex - lastOwnerFixX, ey - lastOwnerFixY);
 			double oReach = noise + SUB_MAX_SPEED * sinceO + 95.0;
@@ -512,6 +522,21 @@ public final class GreystoneTorpedo implements TorpedoController {
 			tx = (sx - nvx * st) / n;
 			ty = (sy - nvy * st) / n;
 		} else {
+			if (hCount >= 2) {
+				int prevIdx = (hHead - 2 + HISTORY) % HISTORY;
+				double span = (tick - ht[prevIdx]) * dt;
+				if (span >= 0.8 && span <= 25.0) {
+					double nvx = (tX - hx[prevIdx]) / span;
+					double nvy = (tY - hy[prevIdx]) / span;
+					double sp = Math.hypot(nvx, nvy);
+					if (sp > SUB_MAX_SPEED) {
+						nvx *= SUB_MAX_SPEED / sp;
+						nvy *= SUB_MAX_SPEED / sp;
+					}
+					tvx += 0.65 * (nvx - tvx);
+					tvy += 0.65 * (nvy - tvy);
+				}
+			}
 			tx = tX;
 			ty = tY;
 		}

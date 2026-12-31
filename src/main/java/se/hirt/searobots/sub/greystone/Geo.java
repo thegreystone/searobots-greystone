@@ -31,6 +31,11 @@ final class Geo {
 	static final double TORP_MAX_FIN = TORP_STALL / (Math.PI / 4.0); // ~0.6667
 	static final double TORP_MAX_SPEED = 23.0;
 	static final double TORP_FUEL_SECONDS = 240.0;
+	/**
+	 * Powered endurance of our own torpedoes. On SeaRobots 0.1.5 fuel burns only on ticks with a
+	 * positive throttle command, so resting the motor every third tick stretches 240 s to 360 s.
+	 */
+	static final double OWN_TORP_FUEL_SECONDS = 360.0;
 
 	private static final VehicleConfig SUB_CFG = VehicleConfig.submarine();
 
