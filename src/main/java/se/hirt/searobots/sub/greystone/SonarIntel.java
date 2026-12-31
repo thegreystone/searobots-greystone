@@ -71,6 +71,7 @@ final class SonarIntel {
 		double sigma = 4000.0;
 		long activeTick = -100_000;
 		double lastActiveRange = 5000.0;
+		double lastActiveX, lastActiveY;
 		int steadyFixes;
 
 		long passiveTick = -100_000;
@@ -135,6 +136,8 @@ final class SonarIntel {
 			activeTick = tick;
 			lastUpdateTick = tick;
 			lastActiveRange = range;
+			lastActiveX = fx;
+			lastActiveY = fy;
 			hasActiveFix = true;
 			valid = true;
 			sigma = Math.max(25.0, range * 0.03 + 15.0);
@@ -180,6 +183,8 @@ final class SonarIntel {
 		void addExplosionFix(long tick, double fx, double fy) {
 			x = fx;
 			y = fy;
+			lastActiveX = fx;
+			lastActiveY = fy;
 			activeTick = tick;
 			lastUpdateTick = tick;
 			hasActiveFix = true;
@@ -449,6 +454,9 @@ final class SonarIntel {
 		private final int cols, rows;
 		private final long[] lastSwept;
 		boolean haveGoal;
+		boolean goalRequiresBridge;
+		int goalBridgeToRegion;
+		double goalEntryX, goalEntryY;
 		double goalX, goalY;
 
 		Lookout(SeaChart chart) {
@@ -477,12 +485,75 @@ final class SonarIntel {
 			}
 		}
 
+		double regionSweptFraction(int reg) {
+			if (reg <= 0) return 0.0;
+			int total = 0, swept = 0;
+			for (int r = 0; r < rows; r++) {
+				int gr = Math.min(chart.n - 1, r * STEP + STEP / 2);
+				for (int c = 0; c < cols; c++) {
+					int gc = Math.min(chart.n - 1, c * STEP + STEP / 2);
+					int idx = gr * chart.n + gc;
+					if (chart.subCost[idx] == 0f || chart.region[idx] != reg) continue;
+					total++;
+					if (lastSwept[r * cols + c] >= 0) swept++;
+				}
+			}
+			return total > 0 ? (double) swept / total : 1.0;
+		}
+
+		/**
+		 * Actively decides whether Greystone should cross a precomputed shallow saddle into another
+		 * Major Basin based on map basin topology, sweep completion, and cross-ridge passive intel.
+		 */
+		boolean shouldActivelyCrossBasin(long tick, double sx, double sy, boolean neverEngaged,
+				boolean heardEnemyRecently, int estEnemyMajor, double enemySigma, double enemyUpdateAgeSec) {
+			if (!chart.hasSeparatedBasins) return false;
+			int myReg = chart.regionAt(sx, sy);
+			if (myReg == 0) return true;
+			if (!chart.isMajorBasin(myReg)) {
+				return tick > 50L * 90 && regionSweptFraction(myReg) >= 0.75;
+			}
+			if (!chart.hasBridgeFrom(myReg)) return false;
+
+			double myShare = chart.regionShare(myReg);
+			double mySwept = regionSweptFraction(myReg);
+
+			// 1) Cross-ridge passive contact converged inside another Major Basin
+			if (estEnemyMajor > 0 && estEnemyMajor != myReg && chart.isMajorBasin(estEnemyMajor)
+					&& enemySigma < 1800.0 && enemyUpdateAgeSec < 300.0 && mySwept >= 0.60 && tick > 50L * 420) {
+				return true;
+			}
+			// Once we have actively engaged the enemy in our current basin, never abandon this basin on a
+			// blind sweep timer when a crippled opponent goes silent — only cross if passive TMA above
+			// genuinely localizes them inside another Major Basin!
+			if (!neverEngaged) {
+				return false;
+			}
+			// 2) Small isolated spawn pocket (<35% of ocean): cross early once pocket is swept!
+			if (myShare < 0.35 && (!heardEnemyRecently || estEnemyMajor != myReg)
+					&& mySwept >= 0.80 && tick > 50L * 210) {
+				return true;
+			}
+			// 3) Dominant main ocean (>=72% of map): never crawl onto a side-lagoon
+			//    sill while an enemy is still audible anywhere, and sweep >=86% (>=24m) first!
+			if (myShare >= 0.72) {
+				return !heardEnemyRecently && mySwept >= 0.86 && tick > 50L * 1440;
+			}
+			// 4) Balanced split-ocean map (35%..72%): cross once >=84% of our half is swept without active fix
+			long minTicks = 50L * (long) (240.0 + 1000.0 * myShare);
+			return (!heardEnemyRecently || estEnemyMajor != myReg)
+					&& mySwept >= 0.84 && tick > minTicks;
+		}
+
 		void chooseGoal(long tick, double sx, double sy, double hintX, double hintY, boolean useHint,
-				double minHintDist, double hintAgeSec) {
+				double minHintDist, double hintAgeSec, boolean enemyDry, boolean activelyCross,
+				int estEnemyMajor) {
 			int myReg = chart.regionAt(sx, sy);
 			double bestScore = -1e18;
 			double bx = 0, by = 0;
 			boolean found = false;
+			goalRequiresBridge = false;
+			goalBridgeToRegion = 0;
 
 			double effMinDist = 0.0;
 			if (useHint && minHintDist > 0.0) {
@@ -530,6 +601,112 @@ final class SonarIntel {
 						bx = cx;
 						by = cy;
 						found = true;
+					}
+				}
+			}
+			// Active topology-driven inter-basin crossing using precomputed cover-scored BasinPortals
+			if (activelyCross && chart.hasSeparatedBasins) {
+				int fromReg = chart.isMajorBasin(myReg) ? myReg : chart.nearestMajorBasinAt(sx, sy);
+				if (chart.isMajorBasin(fromReg)) {
+					int mb = chart.majorBasinCount;
+					int[] regTotal = new int[mb + 1];
+					int[] regUnswept = new int[mb + 1];
+					double[] regMaxAge = new double[mb + 1];
+					for (int r = 0; r < rows; r++) {
+						int gr = Math.min(chart.n - 1, r * STEP + STEP / 2);
+						for (int c = 0; c < cols; c++) {
+							int gc = Math.min(chart.n - 1, c * STEP + STEP / 2);
+							int idx = gr * chart.n + gc;
+							int reg = chart.region[idx];
+							if (chart.subCost[idx] > 0f && reg >= 1 && reg <= mb) {
+								regTotal[reg]++;
+								long ls = lastSwept[r * cols + c];
+								if (ls < 0) {
+									regUnswept[reg]++;
+									regMaxAge[reg] = 1e6;
+								} else {
+									double age = (tick - ls) * DT;
+									if (age > regMaxAge[reg]) regMaxAge[reg] = age;
+								}
+							}
+						}
+					}
+
+					SeaChart.BasinPortal[] cands = new SeaChart.BasinPortal[mb * SeaChart.MAX_PORTALS_PER_PAIR];
+					double[] candScores = new double[cands.length];
+					int nCands = 0;
+
+					for (int toReg = 1; toReg <= mb; toReg++) {
+						if (toReg == fromReg) continue;
+						int pCount = chart.portalCount(fromReg, toReg);
+						if (pCount <= 0 || regTotal[toReg] <= 0) continue;
+						double unsweptFrac = (double) regUnswept[toReg] / regTotal[toReg];
+						boolean targetHasEnemy = (toReg == estEnemyMajor);
+						if (!targetHasEnemy && unsweptFrac < 0.22 && regMaxAge[toReg] < 480.0) {
+							continue;
+						}
+						double basinValue = (targetHasEnemy ? 2400.0 : 0.0)
+								+ unsweptFrac * 1800.0
+								+ Math.min(1500.0, regUnswept[toReg] * 16.0)
+								+ Math.min(450.0, regMaxAge[toReg]) * 0.8;
+
+						for (int p = 0; p < pCount; p++) {
+							SeaChart.BasinPortal portal = chart.portal(fromReg, toReg, p);
+							double dEntry = Geo.dist(sx, sy, portal.entryX, portal.entryY);
+							double score = basinValue + portal.baseScore - dEntry * 0.11;
+
+							if (useHint) {
+								double dExitEnemy = Geo.dist(portal.exitX, portal.exitY, hintX, hintY);
+								if (!enemyDry && hintAgeSec < 240.0) {
+									// Never emerge at shallow depth straight into an armed enemy's kill zone
+									if (dExitEnemy < 1850.0) continue;
+									if (dExitEnemy < 3200.0) {
+										double ezCheck = Math.max(-120.0, portal.exitFloor + 35.0);
+										double occ = (portal.exitCoverScore >= 95.0f)
+												? Geo.terrainOcclusionDb(chart.terrain, portal.exitX, portal.exitY,
+														ezCheck, hintX, hintY, -140.0, 80.0)
+												: 0.0;
+										if (portal.exitCoverScore >= 95.0f && occ >= 50.0) {
+											score += 280.0; // solid island/ridge masks our exit plunge pool!
+										} else {
+											score -= (3200.0 - dExitEnemy) * 0.85;
+										}
+									} else {
+										score -= Math.max(0.0, dExitEnemy - 3600.0) * 0.12;
+									}
+								} else {
+									score -= dExitEnemy * 0.15;
+								}
+							}
+							cands[nCands] = portal;
+							candScores[nCands] = score;
+							nCands++;
+						}
+					}
+
+					boolean[] tried = new boolean[nCands];
+					for (int attempt = 0; attempt < nCands; attempt++) {
+						int bestIdx = -1;
+						double bestPortalScore = -1e18;
+						for (int i = 0; i < nCands; i++) {
+							if (!tried[i] && candScores[i] > bestPortalScore) {
+								bestPortalScore = candScores[i];
+								bestIdx = i;
+							}
+						}
+						if (bestIdx < 0) break;
+						tried[bestIdx] = true;
+						SeaChart.BasinPortal chosen = cands[bestIdx];
+						if (chart.planBridgeRoute(sx, sy, chosen.exitX, chosen.exitY)) {
+							haveGoal = true;
+							goalRequiresBridge = true;
+							goalBridgeToRegion = chosen.toRegion;
+							goalEntryX = chosen.entryX;
+							goalEntryY = chosen.entryY;
+							goalX = chosen.exitX;
+							goalY = chosen.exitY;
+							return;
+						}
 					}
 				}
 			}
@@ -594,12 +771,14 @@ final class SonarIntel {
 	long enemyDeadTick = -100_000;
 	int ownHits;
 	int enemyPings;
+	int rapidEnemyPings;
 	long lastEnemyPingTick = -100_000;
 	double lastEnemyPingBearing = Double.NaN;
 	long firstContactTick = -1;
 	int enemyTorpsLaunched;
 	int currentSalvoPeak;
 	int salvoStartDetCount;
+	long salvoPeakRiseTick = -100_000;
 	long lastHostileEchoTick = -100_000;
 	// Engine-verified destroyed enemy torpedoes (deduplicated by ExplosionEvent.torpedoId())
 	private final int[] enemyDetIds = new int[32];
@@ -812,6 +991,9 @@ final class SonarIntel {
 		if (hostileCount > 0) {
 			if (currentSalvoPeak == 0) {
 				salvoStartDetCount = enemyDetCount;
+				salvoPeakRiseTick = tick;
+			} else if (hostileCount > currentSalvoPeak) {
+				salvoPeakRiseTick = tick;
 			}
 			currentSalvoPeak = Math.max(currentSalvoPeak, hostileCount);
 			lastHostileEchoTick = tick;
@@ -947,8 +1129,12 @@ final class SonarIntel {
 
 		if (sub != null) {
 			if (sub.signalExcess() > 82.0) {
-				if (tick - lastEnemyPingTick > 80) {
+				long gap = tick - lastEnemyPingTick;
+				if (gap > 80) {
 					enemyPings++;
+					if (lastEnemyPingTick >= 0 && gap <= 50L * 9) {
+						rapidEnemyPings++;
+					}
 				}
 				lastEnemyPingTick = tick;
 				lastEnemyPingBearing = sub.bearing();
