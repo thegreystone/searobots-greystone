@@ -63,6 +63,7 @@ final class TacticalEscape {
 	boolean hasCoverAnchor;
 	boolean coverIsPhysicalIsland;
 	double coverAnchorX, coverAnchorY, coverAnchorZ;
+	double coverEntryX, coverEntryY;
 	double coverTimeSec;
 
 	TacticalEscape(SeaChart chart) {
@@ -252,19 +253,27 @@ final class TacticalEscape {
 	}
 
 	private boolean closesAnyThreat(double x, double y, double h) {
+		double cone = chart.cornerPin(x, y) > 550.0 ? Math.toRadians(40.0) : Math.toRadians(68.0);
 		for (int i = 0; i < threatCount; i++) {
 			double toT = Geo.bearing(x, y, threatX[i], threatY[i]);
-			if (Math.abs(Geo.angleDiff(h, toT)) < Math.toRadians(68.0)) {
+			if (Math.abs(Geo.angleDiff(h, toT)) < cone) {
 				return true;
 			}
 		}
 		return false;
 	}
 
+	private static double turnLagSec(double turn, double hpRatio) {
+		double base = 20.0 * Math.pow(turn / (Math.PI / 2.0), 1.55);
+		if (hpRatio >= 0.99) return base;
+		double r = Geo.clamp(hpRatio, 0.0, 1.0);
+		double cf = 0.4 + 0.6 * r * r;
+		return hpRatio < 0.65 ? base / Math.sqrt(Math.max(0.4, cf)) : base;
+	}
+
 	/**
 	 * Plans a safety-first escape route staying strictly ahead of every loaded threat until true
-	 * fuel exhaustion ({@code beyondReach}). Strongly rejects closing headings toward threats and
-	 * prioritizes wide-margin distance-opening escapes so pursuing torpedoes can never cut us off.
+	 * fuel exhaustion ({@code beyondReach}) using true water-path torpedo arrival times around islands.
 	 */
 	boolean plan(double x, double y, double heading, double speed, double hpRatio,
 			double delay, double margin, boolean preferCover) {
@@ -293,8 +302,7 @@ final class TacticalEscape {
 
 		boolean startAlreadyBeyond = beyondReach(start, x, y);
 
-		// Evaluate 24 continuous Euclidean straight escape rays (eliminating 8-grid octile dogleg loss
-		// when outrunning torpedoes in open water!)
+		// Evaluate 24 continuous Euclidean escape rays, gated by real turning-advance feasibility!
 		double bestRayX = Double.NaN, bestRayY = Double.NaN;
 		double bestRayTime = Double.POSITIVE_INFINITY;
 		double bestRayPrio = Double.POSITIVE_INFINITY;
@@ -304,7 +312,7 @@ final class TacticalEscape {
 				if (closesAnyThreat(x, y, h)) continue;
 				double sinH = Math.sin(h), cosH = Math.cos(h);
 				double turn = Math.abs(Geo.wrap(h - heading));
-				double tBase = delay + spoolUp + 20.0 * Math.pow(turn / (Math.PI / 2.0), 1.55);
+				double tBase = delay + spoolUp + turnLagSec(turn, hpRatio);
 				for (double d = 300.0; d <= 4350.0; d += 150.0) {
 					double px = x + sinH * d, py = y + cosH * d;
 					int cell = chart.row(py) * n + chart.col(px);
@@ -318,7 +326,8 @@ final class TacticalEscape {
 					double tArr = torpArrivalAtCell(cell, px, py);
 					if (t + margin >= tArr) break;
 					if (beyondReach(cell, px, py)) {
-						double edgePen = edge < 750.0 ? Geo.sq((750.0 - edge) / 450.0) * 16.0 : 0.0;
+						double edgePen = (edge < 750.0 ? Geo.sq((750.0 - edge) / 450.0) * 16.0 : 0.0)
+								+ chart.cornerPin(px, py) * 0.032;
 						double closerPen = Math.max(0.0, startMinThreatD - minThreatDist(px, py)) / 10.0;
 						double prio = t + closerPen + edgePen;
 						if (prio < bestRayPrio) {
@@ -333,8 +342,8 @@ final class TacticalEscape {
 			}
 		}
 
-		// Two-pass seeding from nearest passable water (so drifting 1m onto a subCost==0 boundary
-		// or shoal cell NEVER breaks seeding!), with a short-radius fallback for tight channels.
+		// Two-pass seeding from nearest passable water (enforcing turn-arc clearance on 300m seeds,
+		// with a 160m short-radius fallback for tight channels).
 		double sx = chart.passable(x, y) ? x : chart.cellX(start % n);
 		double sy = chart.passable(x, y) ? y : chart.cellY(start / n);
 		double startShiftT = Math.hypot(sx - x, sy - y) / run;
@@ -352,7 +361,7 @@ final class TacticalEscape {
 					int cell = chart.row(py) * n + chart.col(px);
 					if (cell < 0 || cell >= n * n || chart.subCost[cell] == 0f) continue;
 					double turn = Math.abs(Geo.wrap(h - heading));
-					double t = delay + startShiftT + spoolUp + 20.0 * Math.pow(turn / (Math.PI / 2.0), 1.55)
+					double t = delay + startShiftT + spoolUp + turnLagSec(turn, hpRatio)
 							+ seedR / run;
 					double tArr = torpArrivalAtCell(cell, px, py);
 					if (t + margin >= tArr) continue;
@@ -360,7 +369,8 @@ final class TacticalEscape {
 					double closerPen = Math.max(0.0, startMinThreatD - minThreatDist(px, py)) / 10.0;
 					double thinPen = lead < 36.0 ? (36.0 - lead) * 1.4 : 0.0;
 					double edge = chart.area.distanceToBoundary(px, py);
-					double edgePen = edge < 750.0 ? Geo.sq((750.0 - edge) / 450.0) * 16.0 : 0.0;
+					double edgePen = (edge < 750.0 ? Geo.sq((750.0 - edge) / 450.0) * 16.0 : 0.0)
+							+ chart.cornerPin(px, py) * 0.032;
 					float prio = (float) (t + closerPen + thinPen + edgePen);
 					if (subStamp[cell] != subSearchId || t < subTime[cell]) {
 						subStamp[cell] = subSearchId;
@@ -389,7 +399,7 @@ final class TacticalEscape {
 					double h = Geo.bearing(sx, sy, nx, ny);
 					double turn = Math.abs(Geo.wrap(h - heading));
 					double len = (dr != 0 && dc != 0) ? 141.421 : 100.0;
-					double t = delay + startShiftT + spoolUp + 20.0 * Math.pow(turn / (Math.PI / 2.0), 1.55) + len / run;
+					double t = delay + startShiftT + spoolUp + turnLagSec(turn, hpRatio) + len / run;
 					double tArr = torpArrivalAtCell(ni, nx, ny);
 					if (t + margin >= tArr) continue;
 					subStamp[ni] = subSearchId;
@@ -433,9 +443,11 @@ final class TacticalEscape {
 			}
 
 			// Track widest-room, furthest-separation cell in case trapped inside lethal reach
+			// (heavily penalizing 2-wall 90-deg corner apexes so we break out along the open wall!)
 			double survScore = (minThreatDist(cx, cy) - startMinThreatD) * 0.085
 					+ Math.min(chart.room[cur], 1250f) * 0.055
-					- Math.hypot(cx, cy) * 0.010;
+					- Math.hypot(cx, cy) * 0.010
+					- chart.cornerPin(cx, cy) * 0.14;
 			if (cur != start && survScore > bestSurviveScore) {
 				bestSurviveScore = survScore;
 				bestSurvive = cur;
@@ -465,7 +477,8 @@ final class TacticalEscape {
 					double closerPen = Math.max(0.0, startMinThreatD - minThreatDist(nx, ny)) / 10.0;
 					double thinPen = lead < 36.0 ? (36.0 - lead) * 1.4 : 0.0;
 					double edge = chart.area.distanceToBoundary(nx, ny);
-					double edgePen = edge < 750.0 ? Geo.sq((750.0 - edge) / 450.0) * 16.0 : 0.0;
+					double edgePen = (edge < 750.0 ? Geo.sq((750.0 - edge) / 450.0) * 16.0 : 0.0)
+							+ chart.cornerPin(nx, ny) * 0.032;
 					float prio = (float) (nt + closerPen + thinPen + edgePen);
 					subStamp[ni] = subSearchId;
 					subTime[ni] = nt;
@@ -479,12 +492,16 @@ final class TacticalEscape {
 		if (startAlreadyBeyond && goal < 0 && bestSurvive >= 0) {
 			goal = bestSurvive;
 		}
+		boolean rayViaCover = Double.isFinite(bestRayTime) && usingField
+				&& (minEuclidTorpTime(bestRayX, bestRayY) < longestFuel - 8.0);
+		boolean goalViaCover = goal >= 0 && usingField
+				&& (minEuclidTorpTime(chart.cellX(goal % n), chart.cellY(goal / n)) < longestFuel - 8.0);
 		if (Double.isFinite(bestRayTime) && (goal < 0 || bestRayPrio <= subKey[goal] + 1.5)) {
 			routeX[0] = bestRayX;
 			routeY[0] = bestRayY;
 			routeLength = 1;
 			escapeSeconds = bestRayTime;
-			escapedViaCover = usingField && (minEuclidTorpTime(bestRayX, bestRayY) < longestFuel - 8.0);
+			escapedViaCover = rayViaCover;
 			return true;
 		}
 		int end = goal >= 0 ? goal : bestSurvive;
@@ -493,8 +510,7 @@ final class TacticalEscape {
 		reconstructRoute(x, y, start, end);
 		escapeSeconds = startAlreadyBeyond ? 0.0 : subTime[end];
 		if (goal >= 0) {
-			double gx = chart.cellX(goal % n), gy = chart.cellY(goal / n);
-			escapedViaCover = usingField && (minEuclidTorpTime(gx, gy) < longestFuel - 8.0);
+			escapedViaCover = goalViaCover;
 			return true;
 		}
 		return subTime[end] >= longestFuel - margin - 12.0;
@@ -590,6 +606,8 @@ final class TacticalEscape {
 			coverAnchorX = bx;
 			coverAnchorY = by;
 			coverAnchorZ = bz;
+			coverEntryX = bx;
+			coverEntryY = by;
 			coverTimeSec = bTime;
 		}
 	}

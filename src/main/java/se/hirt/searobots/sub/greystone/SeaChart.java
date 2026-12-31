@@ -24,6 +24,40 @@ final class SeaChart {
 	static final double BOUNDARY_BLOCK = 300.0;
 	static final double BOUNDARY_SOFT = 900.0;
 	static final double TIGHT_ROOM = 620.0;
+	static final int MAX_MAJOR_BASINS = 8;
+	static final int MAX_PORTALS_PER_PAIR = 3;
+
+	static final class BasinPortal {
+		final int fromRegion;
+		final int toRegion;
+		final double entryX, entryY;
+		final double exitX, exitY;
+		final float saddleCost;
+		final float bottleneckFloor;
+		final float exitFloor;
+		final float exitCoverDist;
+		final float exitCoverScore;
+		final float exitRoom;
+		final float baseScore;
+
+		BasinPortal(int fromRegion, int toRegion, double entryX, double entryY, double exitX, double exitY,
+				float saddleCost, float bottleneckFloor, float exitFloor, float exitCoverDist,
+				float exitCoverScore, float exitRoom, float baseScore) {
+			this.fromRegion = fromRegion;
+			this.toRegion = toRegion;
+			this.entryX = entryX;
+			this.entryY = entryY;
+			this.exitX = exitX;
+			this.exitY = exitY;
+			this.saddleCost = saddleCost;
+			this.bottleneckFloor = bottleneckFloor;
+			this.exitFloor = exitFloor;
+			this.exitCoverDist = exitCoverDist;
+			this.exitCoverScore = exitCoverScore;
+			this.exitRoom = exitRoom;
+			this.baseScore = baseScore;
+		}
+	}
 
 	final TerrainMap terrain;
 	final BattleArea area;
@@ -33,13 +67,23 @@ final class SeaChart {
 	final float[] ownFloor;
 	final float[] dilatedFloor;
 	final float[] subCost; // 0 = impassable for submarine
+	final boolean[] bridgePassable; // true = cautiously passable (-32m..-58m saddle) for emergency basin crossing
 	final boolean[] torpPassable; // true = comfortably passable for own dogleg torpedo
 	final boolean[] enemyTorpPassable; // true = passable for hostile torpedo (blocked only by solid islands)
 	final boolean[] hardCover; // true = true surface/awash island blocker
 	final float[] room; // distance (m) to nearest sub shoal or boundary
 	final float[] coverDist; // distance (m) to nearest hard cover island/reef
-	final int[] region; // connected component id of sub passable water
+	final int[] region; // connected component id of sub passable water (1 = largest basin, descending)
 	final boolean hasHardCover;
+
+	// Precomputed basin topology & cover-scored inter-basin saddle graph
+	int numRegions;
+	int totalPassableCells;
+	int[] regionCells = new int[1];
+	int majorBasinCount;
+	boolean hasSeparatedBasins;
+	private BasinPortal[][][] portals;
+	private int[][] portalCounts;
 
 	// Reusable A* buffers
 	private final float[] g;
@@ -52,8 +96,8 @@ final class SeaChart {
 	private int searchId;
 
 	// Planned submarine route
-	final double[] routeX = new double[64];
-	final double[] routeY = new double[64];
+	final double[] routeX = new double[96];
+	final double[] routeY = new double[96];
 	int routeLength;
 
 	// Planned torpedo dogleg waypoints
@@ -71,6 +115,7 @@ final class SeaChart {
 		ownFloor = new float[total];
 		dilatedFloor = new float[total];
 		subCost = new float[total];
+		bridgePassable = new boolean[total];
 		torpPassable = new boolean[total];
 		enemyTorpPassable = new boolean[total];
 		hardCover = new boolean[total];
@@ -148,6 +193,7 @@ final class SeaChart {
 				if (c < n - 1) crossMax = Math.max(crossMax, ownFloor[i + 1]);
 				if (r > 0) crossMax = Math.max(crossMax, ownFloor[i - n]);
 				if (r < n - 1) crossMax = Math.max(crossMax, ownFloor[i + n]);
+				bridgePassable[i] = (edge >= 260.0) && (own <= -26.5f);
 				if (edge < BOUNDARY_BLOCK || own > SUB_HARD_FLOOR || crossMax > SUB_CLIFF_FLOOR) {
 					subCost[i] = 0f;
 					continue;
@@ -222,7 +268,292 @@ final class SeaChart {
 				}
 			}
 		}
+		analyzeBasins(nextRegion, anyCover);
 		return anyCover;
+	}
+
+	/**
+	 * Precomputes map basin topology at {@code init()}: sorts deep-water components by size,
+	 * detects genuine multi-basin separations, and runs multi-source Dijkstra across shallow
+	 * saddles to discover up to {@link #MAX_PORTALS_PER_PAIR} spatially distinct crossings per
+	 * basin pair — scoring both saddle bottleneck clearance/width AND exit cover in the new basin.
+	 */
+	private void analyzeBasins(int rawRegions, boolean anyCover) {
+		numRegions = rawRegions;
+		totalPassableCells = 0;
+		majorBasinCount = 0;
+		hasSeparatedBasins = false;
+		if (rawRegions <= 0) {
+			regionCells = new int[1];
+			return;
+		}
+
+		int total = n * n;
+		int[] rawCounts = new int[rawRegions + 1];
+		for (int i = 0; i < total; i++) {
+			int r = region[i];
+			if (r > 0) {
+				rawCounts[r]++;
+				totalPassableCells++;
+			}
+		}
+
+		// Sort regions 1..rawRegions descending by area so Major Basins are always 1..majorBasinCount
+		int[] order = new int[rawRegions + 1];
+		for (int r = 1; r <= rawRegions; r++) order[r] = r;
+		for (int i = 2; i <= rawRegions; i++) {
+			int keyReg = order[i];
+			int keyCnt = rawCounts[keyReg];
+			int j = i - 1;
+			while (j >= 1 && rawCounts[order[j]] < keyCnt) {
+				order[j + 1] = order[j];
+				j--;
+			}
+			order[j + 1] = keyReg;
+		}
+		int[] remap = new int[rawRegions + 1];
+		regionCells = new int[rawRegions + 1];
+		for (int newId = 1; newId <= rawRegions; newId++) {
+			int oldId = order[newId];
+			remap[oldId] = newId;
+			regionCells[newId] = rawCounts[oldId];
+		}
+		for (int i = 0; i < total; i++) {
+			if (region[i] > 0) {
+				region[i] = remap[region[i]];
+			}
+		}
+
+		int minMajorCells = Math.max(115, (int) (totalPassableCells * 0.08));
+		int limit = Math.min(rawRegions, MAX_MAJOR_BASINS);
+		for (int r = 1; r <= limit; r++) {
+			if (regionCells[r] >= minMajorCells) {
+				majorBasinCount = r;
+			} else {
+				break;
+			}
+		}
+		hasSeparatedBasins = (majorBasinCount >= 2);
+		if (!hasSeparatedBasins) {
+			return;
+		}
+
+		portals = new BasinPortal[majorBasinCount + 1][majorBasinCount + 1][MAX_PORTALS_PER_PAIR];
+		portalCounts = new int[majorBasinCount + 1][majorBasinCount + 1];
+
+		float[] dist = new float[total];
+		float[] worstFloor = new float[total];
+		float[] destTravel = new float[total];
+		int[] entryIdx = new int[total];
+		float[] candScores = new float[total];
+
+		for (int fromReg = 1; fromReg <= majorBasinCount; fromReg++) {
+			java.util.Arrays.fill(dist, Float.POSITIVE_INFINITY);
+			heapSize = 0;
+
+			// Seed multi-source Dijkstra from rim cells of fromReg
+			for (int r = 0; r < n; r++) {
+				for (int c = 0; c < n; c++) {
+					int i = r * n + c;
+					if (region[i] != fromReg) continue;
+					dist[i] = 0f;
+					worstFloor[i] = -200f;
+					destTravel[i] = 0f;
+					entryIdx[i] = i;
+					boolean onRim = false;
+					for (int dr = -1; dr <= 1 && !onRim; dr++) {
+						int nr = r + dr;
+						if (nr < 0 || nr >= n) continue;
+						for (int dc = -1; dc <= 1; dc++) {
+							int nc = c + dc;
+							if (nc >= 0 && nc < n && region[nr * n + nc] != fromReg) {
+								onRim = true;
+								break;
+							}
+						}
+					}
+					if (onRim) {
+						push(i, 0f);
+					}
+				}
+			}
+
+			while (heapSize > 0) {
+				float dCur = heapKey[0];
+				int cur = pop();
+				if (dCur > dist[cur] + 1e-3f) continue;
+				int curReg = region[cur];
+				boolean curInOtherMajor = (curReg >= 1 && curReg <= majorBasinCount && curReg != fromReg);
+				int cc = cur % n, cr = cur / n;
+				for (int dr = -1; dr <= 1; dr++) {
+					int nr = cr + dr;
+					if (nr < 0 || nr >= n) continue;
+					for (int dc = -1; dc <= 1; dc++) {
+						if (dr == 0 && dc == 0) continue;
+						int nc = cc + dc;
+						if (nc < 0 || nc >= n) continue;
+						int ni = nr * n + nc;
+						int niReg = region[ni];
+						if (niReg == fromReg) continue;
+						if (subCost[ni] == 0f && !bridgePassable[ni]) continue;
+						if (dr != 0 && dc != 0
+								&& (ownFloor[cr * n + nc] > -20.0f || ownFloor[nr * n + cc] > -20.0f)) {
+							continue;
+						}
+						// Do not route through an intermediate Major Basin B to claim a direct A->C portal
+						if (curInOtherMajor && niReg != curReg) continue;
+
+						boolean niInOtherMajor = (niReg >= 1 && niReg <= majorBasinCount && niReg != fromReg);
+						float stepMetres = (dr != 0 && dc != 0) ? 141.42136f : 100.0f;
+						float stepCells = (dr != 0 && dc != 0) ? 1.4142136f : 1.0f;
+						float newDestTravel = 0f;
+						float stepCost;
+						float newWorst;
+						if (niInOtherMajor) {
+							newDestTravel = curInOtherMajor ? (destTravel[cur] + stepMetres) : stepMetres;
+							if (newDestTravel > 950.0f) continue;
+							stepCost = stepCells * subCost[ni] * 1.15f;
+							newWorst = worstFloor[cur];
+						} else {
+							stepCost = stepCells * bridgeStepCost(ni);
+							newWorst = (subCost[ni] == 0f) ? Math.max(worstFloor[cur], ownFloor[ni]) : worstFloor[cur];
+						}
+						float tent = dCur + stepCost;
+						if (tent < dist[ni]) {
+							dist[ni] = tent;
+							worstFloor[ni] = newWorst;
+							destTravel[ni] = newDestTravel;
+							entryIdx[ni] = (curReg == fromReg) ? cur : entryIdx[cur];
+							push(ni, tent);
+						}
+					}
+				}
+			}
+
+			// Extract up to MAX_PORTALS_PER_PAIR distinct cover-scored portals into each other Major Basin
+			for (int toReg = 1; toReg <= majorBasinCount; toReg++) {
+				if (toReg == fromReg) continue;
+				boolean hasComfortCandidates = false;
+				for (int j = 0; j < total; j++) {
+					if (region[j] == toReg && Float.isFinite(dist[j])
+							&& destTravel[j] >= 160.0f && ownFloor[j] <= -72.0f) {
+						hasComfortCandidates = true;
+						break;
+					}
+				}
+
+				int candCount = 0;
+				for (int j = 0; j < total; j++) {
+					if (region[j] != toReg || !Float.isFinite(dist[j])) continue;
+					if (hasComfortCandidates && (destTravel[j] < 160.0f || ownFloor[j] > -72.0f)) continue;
+					float covScore = computeExitCoverScore(j, toReg, anyCover);
+					double clearMetres = Math.max(0.0, -worstFloor[j] - 26.5);
+					double depthBonus = Math.min(85.0, Math.max(0.0, -ownFloor[j] - 70.0) * 0.70);
+					double roomBonus = room[j] < 220.0f ? -130.0 : Math.min(75.0, room[j] * 0.08);
+					candScores[j] = (float) (-dist[j] + clearMetres * 7.5 + covScore + depthBonus + roomBonus);
+					rawPath[candCount++] = j;
+				}
+				if (candCount == 0) continue;
+
+				int picked = 0;
+				float bestScore0 = -1e18f;
+				while (picked < MAX_PORTALS_PER_PAIR) {
+					int bestJ = -1;
+					float bestS = -1e18f;
+					for (int k = 0; k < candCount; k++) {
+						int j = rawPath[k];
+						float s = candScores[j];
+						if (s <= bestS) continue;
+						double exX = cellX(j % n), exY = cellY(j / n);
+						int eIdx = entryIdx[j];
+						double enX = cellX(eIdx % n), enY = cellY(eIdx / n);
+						boolean distinct = true;
+						for (int p = 0; p < picked; p++) {
+							BasinPortal prev = portals[fromReg][toReg][p];
+							if (Geo.dist(exX, exY, prev.exitX, prev.exitY) < 1350.0
+									&& Geo.dist(enX, enY, prev.entryX, prev.entryY) < 1350.0) {
+								distinct = false;
+								break;
+							}
+						}
+						if (distinct) {
+							bestS = s;
+							bestJ = j;
+						}
+					}
+					if (bestJ < 0) break;
+					if (picked == 0) {
+						bestScore0 = bestS;
+					} else if (bestS < bestScore0 - 650.0f) {
+						break;
+					}
+					int eIdx = entryIdx[bestJ];
+					float covScore = computeExitCoverScore(bestJ, toReg, anyCover);
+					portals[fromReg][toReg][picked++] = new BasinPortal(
+							fromReg, toReg,
+							cellX(eIdx % n), cellY(eIdx / n),
+							cellX(bestJ % n), cellY(bestJ / n),
+							dist[bestJ], worstFloor[bestJ], ownFloor[bestJ],
+							coverDist[bestJ], covScore, room[bestJ], bestS);
+				}
+				portalCounts[fromReg][toReg] = picked;
+			}
+		}
+	}
+
+	/**
+	 * Convex shallow-depth + lateral-rock-proximity traversal cost for shallow inter-basin cells.
+	 * Strongly favors wider, deeper passes (-45m..-55m) over razor-thin -27m cracks beside rocks.
+	 */
+	float bridgeStepCost(int idx) {
+		if (subCost[idx] > 0f) return subCost[idx];
+		float shallow = Math.max(0f, ownFloor[idx] + 58.0f);
+		float lat = Math.max(0f, dilatedFloor[idx] + 24.0f);
+		return 40.0f + 1.5f * shallow + 0.20f * shallow * shallow + 5.5f * lat;
+	}
+
+	/**
+	 * Evaluates tactical cover &amp; defilade quality at candidate exit staging cell {@code j} upon
+	 * emerging into destination basin {@code toReg}: rewards nearby hard island bastions (&gt; -8m
+	 * torpedo/sonar blockers at 230..1100m standoff) and high submerged ridge shoulders beside a
+	 * deep plunge pool.
+	 */
+	private float computeExitCoverScore(int j, int toReg, boolean anyCover) {
+		double hardBonus = 0.0;
+		float cDist = coverDist[j];
+		if (anyCover && cDist <= 1100.0f && room[j] >= 200.0f) {
+			if (cDist >= 230.0f && room[j] >= 260.0f) {
+				double fit = 1.0 - Math.min(1.0, Math.abs(cDist - 500.0) / 600.0);
+				hardBonus = 95.0 + 100.0 * fit;
+			} else {
+				hardBonus = 45.0;
+			}
+		}
+		double ridgeBonus = 0.0;
+		if (ownFloor[j] <= -95.0f) {
+			double jx = cellX(j % n), jy = cellY(j / n);
+			int blockedDirs = 0, openDeepDirs = 0;
+			double maxRidge = -1e9;
+			for (int d = 0; d < 8; d++) {
+				double ang = d * (Math.PI * 0.25);
+				double sx = Math.sin(ang), sy = Math.cos(ang);
+				double r1 = terrain.elevationAt(jx + sx * 320.0, jy + sy * 320.0);
+				double r2 = terrain.elevationAt(jx + sx * 580.0, jy + sy * 580.0);
+				double hi = Math.max(r1, r2);
+				if (hi > -42.0) {
+					blockedDirs++;
+					if (hi > maxRidge) maxRidge = hi;
+				}
+				int oc = col(jx + sx * 500.0), or = row(jy + sy * 500.0);
+				if (inGrid(oc, or) && region[or * n + oc] == toReg && ownFloor[or * n + oc] <= -95.0f) {
+					openDeepDirs++;
+				}
+			}
+			if (blockedDirs >= 2 && openDeepDirs >= 3) {
+				ridgeBonus = Math.min(115.0, (-ownFloor[j] + maxRidge) * 0.65);
+			}
+		}
+		return (float) Math.min(230.0, hardBonus + 0.65 * ridgeBonus);
 	}
 
 	private void chamferTransform(float[] dist) {
@@ -318,6 +649,65 @@ final class SeaChart {
 	int regionAt(double x, double y) {
 		int c = col(x), r = row(y);
 		return inGrid(c, r) ? region[r * n + c] : 0;
+	}
+
+	/**
+	 * Positive 2-wall corner confinement depth (m) inside a 90-deg rectangular arena corner.
+	 */
+	double cornerPin(double px, double py) {
+		if (area instanceof BattleArea.Rectangular rect) {
+			double dx = Math.max(0.0, rect.halfWidth() - Math.abs(px));
+			double dy = Math.max(0.0, rect.halfHeight() - Math.abs(py));
+			if (dx < 1400.0 && dy < 1400.0) {
+				return (1400.0 - dx) * (1400.0 - dy) / 1400.0;
+			}
+		}
+		return 0.0;
+	}
+
+	boolean isMajorBasin(int reg) {
+		return reg >= 1 && reg <= majorBasinCount;
+	}
+
+	double regionShare(int reg) {
+		if (reg <= 0 || reg >= regionCells.length || totalPassableCells <= 0) return 0.0;
+		return (double) regionCells[reg] / totalPassableCells;
+	}
+
+	boolean hasBridgeFrom(int fromReg) {
+		if (!hasSeparatedBasins || !isMajorBasin(fromReg)) return false;
+		for (int toReg = 1; toReg <= majorBasinCount; toReg++) {
+			if (toReg != fromReg && portalCounts[fromReg][toReg] > 0) return true;
+		}
+		return false;
+	}
+
+	int portalCount(int fromReg, int toReg) {
+		if (!hasSeparatedBasins || !isMajorBasin(fromReg) || !isMajorBasin(toReg)) return 0;
+		return portalCounts[fromReg][toReg];
+	}
+
+	BasinPortal portal(int fromReg, int toReg, int idx) {
+		return portals[fromReg][toReg][idx];
+	}
+
+	/** Nearest Major Basin ID (within 700m) for classifying passive/estimated enemy coordinates. */
+	int nearestMajorBasinAt(double x, double y) {
+		int r0 = regionAt(x, y);
+		if (isMajorBasin(r0)) return r0;
+		int c = Math.clamp(col(x), 0, n - 1), r = Math.clamp(row(y), 0, n - 1);
+		for (int rad = 1; rad <= 7; rad++) {
+			for (int dr = -rad; dr <= rad; dr++) {
+				for (int dc = -rad; dc <= rad; dc++) {
+					if (Math.abs(dr) != rad && Math.abs(dc) != rad) continue;
+					int nr = r + dr, nc = c + dc;
+					if (inGrid(nc, nr) && isMajorBasin(region[nr * n + nc])) {
+						return region[nr * n + nc];
+					}
+				}
+			}
+		}
+		return 0;
 	}
 
 	boolean connected(double x0, double y0, double x1, double y1) {
@@ -554,6 +944,156 @@ final class SeaChart {
 		}
 		routeLength = out;
 		return true;
+	}
+
+	/**
+	 * Emergency inter-basin A* route allowing cautious shallow-saddle crossings ({@code <= -31.5m})
+	 * with heavy cost penalty so the submarine crosses the narrowest saddle into an unexplored deep
+	 * basin only when minutes pass with zero acoustic contact.
+	 */
+	boolean planBridgeRoute(double startX, double startY, double goalX, double goalY) {
+		routeLength = 0;
+		int start = nearestBridgePassable(startX, startY);
+		int goal = nearestPassable(goalX, goalY, 0);
+		if (start < 0 || goal < 0) return false;
+		if (start == goal) {
+			routeX[0] = cellX(goal % n);
+			routeY[0] = cellY(goal / n);
+			routeLength = 1;
+			return true;
+		}
+		searchId++;
+		heapSize = 0;
+		int gc = goal % n, gr = goal / n;
+		g[start] = 0f;
+		parent[start] = -1;
+		stamp[start] = searchId;
+		push(start, octile(start % n, start / n, gc, gr));
+
+		boolean found = false;
+		while (heapSize > 0) {
+			float key = heapKey[0];
+			int cur = pop();
+			int cc = cur % n, cr = cur / n;
+			float gCur = g[cur];
+			if (key > gCur + octile(cc, cr, gc, gr) + 1e-3f) continue;
+			if (cur == goal) {
+				found = true;
+				break;
+			}
+			float curCost = bridgeStepCost(cur);
+			for (int dr = -1; dr <= 1; dr++) {
+				int nr = cr + dr;
+				if (nr < 0 || nr >= n) continue;
+				for (int dc = -1; dc <= 1; dc++) {
+					if (dr == 0 && dc == 0) continue;
+					int nc = cc + dc;
+					if (nc < 0 || nc >= n) continue;
+					int ni = nr * n + nc;
+					if (subCost[ni] == 0f && !bridgePassable[ni]) continue;
+					if (dr != 0 && dc != 0
+							&& (ownFloor[cr * n + nc] > -20.0f || ownFloor[nr * n + cc] > -20.0f)) {
+						continue;
+					}
+					float niCost = bridgeStepCost(ni);
+					float stepLen = (dr != 0 && dc != 0) ? 1.4142f : 1.0f;
+					float tent = gCur + stepLen * 0.5f * (niCost + curCost);
+					if (stamp[ni] != searchId || tent < g[ni]) {
+						stamp[ni] = searchId;
+						g[ni] = tent;
+						parent[ni] = cur;
+						push(ni, tent + octile(nc, nr, gc, gr));
+					}
+				}
+			}
+		}
+		if (!found) return false;
+
+		int len = 0;
+		for (int i = goal; i != -1; i = parent[i]) rawPath[len++] = i;
+
+		int anchor = len - 1;
+		double ax = cellX(rawPath[anchor] % n);
+		double ay = cellY(rawPath[anchor] / n);
+		int out = 0;
+		while (anchor > 0 && out < routeX.length - 1) {
+			int next = anchor - 1;
+			boolean anchorDeep = subCost[rawPath[anchor]] > 0f;
+			for (int cand = 0; cand < anchor - 1; cand++) {
+				int idx = rawPath[cand];
+				double tx = cellX(idx % n), ty = cellY(idx / n);
+				if (anchorDeep && subCost[idx] > 0f) {
+					float lim = Math.max(subCost[idx], Math.max(1.0f, costAt(ax, ay))) + 0.6f;
+					if (clearLine(ax, ay, tx, ty, lim)) {
+						next = cand;
+						break;
+					}
+				} else if (Geo.dist(ax, ay, tx, ty) <= 600.0) {
+					float segMaxFloor = -200f;
+					float segMaxDilated = -200f;
+					for (int k = cand; k <= anchor; k++) {
+						int rk = rawPath[k];
+						if (ownFloor[rk] > segMaxFloor) segMaxFloor = ownFloor[rk];
+						if (dilatedFloor[rk] > segMaxDilated) segMaxDilated = dilatedFloor[rk];
+					}
+					double floorLim = Math.min(-26.5, segMaxFloor + 3.0);
+					double dilatedLim = segMaxDilated + 4.0;
+					if (clearBridgeLine(ax, ay, tx, ty, floorLim, dilatedLim)) {
+						next = cand;
+						break;
+					}
+				}
+			}
+			int idx = rawPath[next];
+			ax = cellX(idx % n);
+			ay = cellY(idx / n);
+			routeX[out] = ax;
+			routeY[out] = ay;
+			out++;
+			anchor = next;
+		}
+		if (out == 0) {
+			routeX[0] = cellX(goal % n);
+			routeY[0] = cellY(goal / n);
+			out = 1;
+		}
+		routeLength = out;
+		return true;
+	}
+
+	private boolean clearBridgeLine(double x0, double y0, double x1, double y1,
+			double maxFloorAllowed, double maxDilatedAllowed) {
+		double dx = x1 - x0, dy = y1 - y0;
+		double d = Math.hypot(dx, dy);
+		int steps = Math.max(1, (int) Math.ceil(d / (CELL * 0.4)));
+		for (int i = 0; i <= steps; i++) {
+			double t = (double) i / steps;
+			double px = x0 + dx * t, py = y0 + dy * t;
+			int c = col(px), r = row(py);
+			if (!inGrid(c, r)) return false;
+			int idx = r * n + c;
+			if (subCost[idx] == 0f && !bridgePassable[idx]) return false;
+			if (dilatedFloor[idx] > maxDilatedAllowed) return false;
+			if (terrain.elevationAt(px, py) > maxFloorAllowed) return false;
+		}
+		return true;
+	}
+
+	private int nearestBridgePassable(double x, double y) {
+		int c0 = Math.clamp(col(x), 0, n - 1), r0 = Math.clamp(row(y), 0, n - 1);
+		if (subCost[r0 * n + c0] > 0f || bridgePassable[r0 * n + c0]) return r0 * n + c0;
+		for (int rad = 1; rad < 25; rad++) {
+			for (int dr = -rad; dr <= rad; dr++) {
+				for (int dc = -rad; dc <= rad; dc++) {
+					if (Math.abs(dr) != rad && Math.abs(dc) != rad) continue;
+					int r = r0 + dr, c = c0 + dc;
+					if (inGrid(c, r) && (subCost[r * n + c] > 0f || bridgePassable[r * n + c])) {
+						return r * n + c;
+					}
+				}
+			}
+		}
+		return -1;
 	}
 
 	// ── Torpedo island-wrap A* dogleg planner ────────────────────────
